@@ -69,6 +69,7 @@ The two rates are close, and with 10 infections in total, no conclusion can be d
 ## Limitations
 
 - Synthea data is simulated, so findings describe the simulation and not real patients.
+- The cost regression scores almost perfectly because the outstanding balance it predicts is mostly the claim amount minus payments, and both are model inputs (target leakage). Treat it as a pipeline check, not a predictive result; a useful version would drop those inputs.
 - The sample is small (105 patients), so the test set is only about 20 patients and the AUC will change a lot between runs. A larger Synthea export would give more stable results.
 - Claim anomaly scores are computed on the same data the model was trained on, so they show which claims the model fits worst, not how it would perform on new claims.
 - Both models use simple feature sets and Random Forest defaults, and the project has not been tuned. Treat the metrics as a baseline.

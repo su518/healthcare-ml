@@ -45,8 +45,31 @@ Written to a `reports/` folder:
 - `feature_importances.csv` — which patient features drive the classifier
 - `covid_vax_infection_summary.csv` — patient counts and infection rate by vaccination group
 
+## Results
+
+Run on a small Synthea sample of 105 patients, so treat every number below as a demonstration of the method, not a finding.
+
+**High-cost patient classifier** (top 25% of patients by total encounter cost)
+- ROC AUC of 0.93 on a held-out test set of roughly 20 patients.
+- Feature importance: `encounter_count` 0.53, `medication_count` 0.15, `income` 0.13, `condition_count` 0.11, `age` 0.08. Encounter count dominates, which is expected because the label is built from encounter costs.
+
+![ROC curve for the high-cost patient classifier](docs/roc_curve.png)
+
+**COVID-19 vaccination vs infection** (descriptive)
+
+| Group | Patients | Infected | Infection rate |
+|---|---|---|---|
+| Vaccinated | 72 | 7 | 9.7% |
+| Unvaccinated | 33 | 3 | 9.1% |
+
+The two rates are close, and with 10 infections in total, no conclusion can be drawn from this difference.
+
+**Claim anomalies:** The two claims with the largest prediction error (about $4,500 and $1,500) stand out clearly. The next claims in the top 10 have no error, because few claims in the sample have a non-zero outstanding balance.
+
 ## Limitations
 
 - Synthea data is simulated, so findings describe the simulation and not real patients.
+- The sample is small (105 patients), so the test set is only about 20 patients and the AUC will change a lot between runs. A larger Synthea export would give more stable results.
+- Claim anomaly scores are computed on the same data the model was trained on, so they show which claims the model fits worst, not how it would perform on new claims.
 - Both models use simple feature sets and Random Forest defaults, and the project has not been tuned. Treat the metrics as a baseline.
 - The COVID comparison is descriptive. It does not control for age, conditions or exposure.

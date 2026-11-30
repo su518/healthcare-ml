@@ -2,71 +2,67 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, cross_val_predict
 from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
 from sklearn.metrics import mean_squared_error, r2_score, roc_auc_score, roc_curve, auc
 import matplotlib.pyplot as plt
 
-# ---- Regression: outstanding claim cost + anomaly detection ----
+# ---- Regression: claim charge prediction + anomaly detection ----
 def fit_cost_regression(transactions: pd.DataFrame, claims: pd.DataFrame, out_dir: Path) -> dict:
-    # normalize join keys (avoid mismatches)
+    """
+    Predict the total charged amount per claim from claim attributes known up front
+    (provider, department, claim type, number of diagnoses, secondary insurance,
+    service month and year). Payments, amounts and outstanding balances are NOT used
+    as inputs, because they are arithmetically tied to the charge (target leakage).
+
+    Anomalies are the claims whose charge differs most from the out-of-fold prediction,
+    so every claim is scored by a model that did not see it during training.
+    """
     transactions = transactions.copy()
     claims = claims.copy()
     transactions["CLAIMID"] = transactions["CLAIMID"].astype(str).str.strip()
     claims["Id"] = claims["Id"].astype(str).str.strip()
 
-    # aggregate by CLAIMID
-    grouped = transactions.groupby('CLAIMID').agg({'AMOUNT':'sum','PAYMENTS':'sum'})
-    denom = grouped['PAYMENTS'].replace(0, np.nan)
-    grouped['AMOUNT_PER_PAYMENT'] = (grouped['AMOUNT'] / denom).fillna(0)
+    # target: total charged amount per claim
+    charges = transactions[transactions["TYPE"] == "CHARGE"]
+    target = pd.to_numeric(charges["AMOUNT"], errors="coerce").fillna(0).groupby(charges["CLAIMID"]).sum()
+    target.name = "TOTAL_CHARGE"
 
-    # detect outstanding column name
-    out_col = "OUTSTANDING1" if "OUTSTANDING1" in claims.columns else (
-              "OUTSTANDING" if "OUTSTANDING" in claims.columns else None)
-    if out_col is None:
-        raise KeyError("Neither OUTSTANDING1 nor OUTSTANDING found in claims.csv")
+    data = claims.set_index("Id").join(target, how="inner")
 
-    claims_subset = claims.set_index('Id')[['PATIENTID','PROVIDERID','STATUS1', out_col]]
-    data = grouped.join(claims_subset, how='left').fillna(0)
+    # features known when the claim is created
+    diag_cols = [c for c in data.columns if c.startswith("DIAGNOSIS") and c[9:].isdigit()]
+    service = pd.to_datetime(data["SERVICEDATE"], errors="coerce", utc=True)
+    X = pd.DataFrame({
+        "provider": pd.factorize(data["PROVIDERID"].astype(str))[0],
+        "department": pd.to_numeric(data["DEPARTMENTID"], errors="coerce").fillna(-1),
+        "claim_type": pd.to_numeric(data["HEALTHCARECLAIMTYPEID1"], errors="coerce").fillna(-1),
+        "n_diagnoses": data[diag_cols].notna().sum(axis=1),
+        "has_secondary_insurance": data["SECONDARYPATIENTINSURANCEID"].notna().astype(int),
+        "service_month": service.dt.month.fillna(0),
+        "service_year": service.dt.year.fillna(0),
+    }, index=data.index)
+    y = data["TOTAL_CHARGE"]
 
-    # encode categoricals
-    for col in ['STATUS1','PROVIDERID']:
-        if col in data.columns and data[col].dtype == 'object':
-            data[col] = pd.factorize(data[col])[0]
+    # held-out evaluation
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+    model = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
+    model.fit(X_train, y_train)
+    y_hat = model.predict(X_test)
+    r2 = float(r2_score(y_test, y_hat))
+    rmse = float(np.sqrt(mean_squared_error(y_test, y_hat)))
 
-    # features/target
-    features = ['AMOUNT','PAYMENTS','AMOUNT_PER_PAYMENT','STATUS1','PROVIDERID']
-    X = data[features]
-    y = pd.to_numeric(data[out_col], errors='coerce').fillna(0)
-
-    n = len(X)
-    model = RandomForestRegressor(random_state=42)
-
-    if n < 4:
-        model.fit(X, y)
-        y_hat = model.predict(X)
-        r2 = float('nan')
-        rmse = float(np.sqrt(mean_squared_error(y, y_hat)))
-    else:
-        test_n = min(max(2, int(np.ceil(0.2 * n))), n - 1)
-        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_n, random_state=42)
-        model.fit(X_train, y_train)
-        y_hat = model.predict(X_test)
-        r2 = float(r2_score(y_test, y_hat)) if len(y_test) >= 2 else float('nan')
-        rmse = float(np.sqrt(mean_squared_error(y_test, y_hat)))
-
-    # anomalies on all rows
-    y_pred_all = model.predict(X)
-    residuals = (y - y_pred_all).abs()
-    anomalies = residuals.nlargest(10)
-    anomalous_claims = data.loc[anomalies.index].copy()
-    anomalous_claims['Residual_Error'] = anomalies
+    # out-of-fold predictions so anomalies are scored by a model that never saw them
+    oof = cross_val_predict(RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1), X, y, cv=5)
+    residuals = (y - oof).abs()
+    top = residuals.nlargest(10)
+    anomalous = data.loc[top.index, ["PATIENTID", "PROVIDERID", "TOTAL_CHARGE"]].copy()
+    anomalous["PREDICTED_CHARGE"] = pd.Series(oof, index=y.index).loc[top.index]
+    anomalous["Residual_Error"] = top
 
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / "top_anomalous_claims.csv"
-    anomalous_claims[['PATIENTID','PROVIDERID', out_col, 'Residual_Error']]\
-        .sort_values('Residual_Error', ascending=False)\
-        .to_csv(csv_path, index=True)
+    anomalous.sort_values("Residual_Error", ascending=False).to_csv(csv_path, index=True, index_label="CLAIMID")
 
     return {"model": model, "r2": r2, "rmse": rmse, "anomalies_csv": str(csv_path)}
 
